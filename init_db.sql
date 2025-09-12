@@ -12,8 +12,7 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 
 CREATE TYPE user_role_enum AS ENUM (
     'client',
-    'employee', 
-    'admin'
+    'employee'
 );
 
 CREATE TYPE inventory_status_enum AS ENUM (
@@ -23,28 +22,38 @@ CREATE TYPE inventory_status_enum AS ENUM (
     'low_stock'
 );
 
-CREATE TYPE movement_type_enum AS ENUM (
-    'inbound',
-    'outbound',
-    'adjustment'
+CREATE TYPE order_type_enum AS ENUM (
+    'local',
+    'national',
+    'international'
 );
 
 CREATE TYPE order_status_enum AS ENUM (
     'pending',
+    'in_process',
+    'in_transit',
     'completed',
     'cancelled'
+
 );
 
-CREATE TYPE invoice_status_enum AS ENUM (
-    'pending',
-    'paid',
-    'overdue'
+CREATE TYPE product_status_enum AS ENUM (
+    'in_stock',
+    'out_of_stock',
+    'discontinued'
 );
 
 CREATE TYPE employee_position_enum AS ENUM (
     'warehouse',    
     'delivery',       
-    'supervisor'    
+    'supervisor',
+    'admin'
+);
+
+CREATE TYPE priority_enum AS ENUM (
+    'normal',
+    'high',
+    'urgent'
 );
 
 -- ============================================
@@ -72,90 +81,70 @@ CREATE TABLE users (
 -- Información específica de clientes
 CREATE TABLE clients (
     user_id UUID PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+    client_number VARCHAR(100) UNIQUE NOT NULL, -- CLT-XXXX
     company_name VARCHAR(255) NOT NULL,
     tax_id VARCHAR(100), -- RFC/Tax ID
     billing_address TEXT,
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+    allocated_volume INTEGER NOT NULL CHECK (allocated_volume >= 0) -- volumen asignado en m3
 );
 
--- Información específica de administradores 
-CREATE TABLE admins (
-    user_id UUID PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
-);
 
 -- Información específica de operadores
 CREATE TABLE employees (
     user_id UUID PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
-    employee_id VARCHAR(50),
     shift VARCHAR(50), -- morning, afternoon, night
-    position employee_position_enum NOT NULL,
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+    position employee_position_enum NOT NULL
 );
 
 -- ============================================
 -- TABLAS DE NEGOCIO (actualizadas)
 -- ============================================
 
+CREATE TABLE categories (
+    category_id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    name VARCHAR(100) UNIQUE NOT NULL,
+    description TEXT,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
 -- Productos (ahora referencia al user_id del cliente)
 CREATE TABLE products (
     product_id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    client_user_id UUID NOT NULL,
+    client_id UUID NOT NULL,
     sku VARCHAR(100) NOT NULL,
     product_name VARCHAR(255) NOT NULL,
     description TEXT,
-    category VARCHAR(100),
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-    
-    FOREIGN KEY (client_user_id) REFERENCES users(user_id),
-    UNIQUE(client_user_id, sku)
-);
-
--- Inventario
-CREATE TABLE inventory (
-    inventory_id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    product_id UUID NOT NULL REFERENCES products(product_id),
-    client_user_id UUID NOT NULL,
-    quantity INTEGER NOT NULL DEFAULT 0,
-    status inventory_status_enum DEFAULT 'in_stock',
+    category UUID REFERENCES categories(category_id),
+    unit VARCHAR(50), -- e.g., box, piece
+    unit_weight DECIMAL(10,2) CHECK (unit_weight >= 0), -- peso por unidad
+    dimensions VARCHAR(100), -- LxWxH en cm
+    stock INTEGER DEFAULT 0 CHECK (stock >= 0),
+    state product_status_enum DEFAULT 'in_stock',
+    location VARCHAR(100), -- ubicación en el almacén A1-B2-01
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-    
-    FOREIGN KEY (client_user_id) REFERENCES users(user_id),
-    CONSTRAINT inventory_quantity_non_negative CHECK (quantity >= 0),
-    UNIQUE(product_id)
-);
 
--- Movimientos de inventario
-CREATE TABLE inventory_movements (
-    movement_id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    inventory_id UUID NOT NULL REFERENCES inventory(inventory_id),
-    client_user_id UUID NOT NULL,
-    operator_user_id UUID,
-    movement_type movement_type_enum NOT NULL,
-    quantity INTEGER NOT NULL,
-    reference_number VARCHAR(100),
-    notes TEXT,
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-    
-    FOREIGN KEY (client_user_id) REFERENCES users(user_id),
-    FOREIGN KEY (operator_user_id) REFERENCES users(user_id),
-    CONSTRAINT movement_quantity_positive CHECK (quantity > 0)
+    FOREIGN KEY (client_id) REFERENCES clients(user_id),
+    UNIQUE(client_id, sku)
 );
 
 -- Órdenes
 CREATE TABLE orders (
     order_id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    client_user_id UUID NOT NULL,
-    order_number VARCHAR(100) UNIQUE NOT NULL,
-    order_type movement_type_enum NOT NULL,
+    order_number VARCHAR(100) UNIQUE NOT NULL, -- ORD-XXXX
+    client_id UUID NOT NULL,
+    order_type order_type_enum NOT NULL,
     status order_status_enum DEFAULT 'pending',
     total_items INTEGER DEFAULT 0,
     notes TEXT,
+    order_weight DECIMAL(10,2) CHECK (order_weight >= 0), -- peso total en kg
+    order_volume DECIMAL(10,2) CHECK (order_volume >= 0), -- volumen total en m3
+    priority priority_enum DEFAULT 'normal',
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
     completed_at TIMESTAMP WITH TIME ZONE,
-    
-    FOREIGN KEY (client_user_id) REFERENCES users(user_id)
+
+    FOREIGN KEY (client_id) REFERENCES clients(user_id)
 );
 
 -- Items de orden
@@ -163,34 +152,18 @@ CREATE TABLE order_items (
     item_id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     order_id UUID NOT NULL REFERENCES orders(order_id),
     product_id UUID NOT NULL REFERENCES products(product_id),
+    items_weight DECIMAL(10,2) CHECK (items_weight >= 0), -- peso total del item en kg
+    items_volume DECIMAL(10,2) CHECK (items_volume >= 0), -- volumen total del item en m3
     quantity INTEGER NOT NULL,
-    processed_quantity INTEGER DEFAULT 0,
-    
-    CONSTRAINT item_quantity_positive CHECK (quantity > 0),
-    CONSTRAINT processed_quantity_non_negative CHECK (processed_quantity >= 0)
-);
 
--- Facturación
-CREATE TABLE invoices (
-    invoice_id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    client_user_id UUID NOT NULL,
-    invoice_number VARCHAR(100) UNIQUE NOT NULL,
-    month DATE NOT NULL, -- Mes facturado
-    base_storage_fee DECIMAL(10,2) DEFAULT 0,
-    overage_fee DECIMAL(10,2) DEFAULT 0,
-    total_amount DECIMAL(10,2) NOT NULL,
-    status invoice_status_enum DEFAULT 'pending',
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-    due_date TIMESTAMP WITH TIME ZONE,
-    paid_at TIMESTAMP WITH TIME ZONE,
-    
-    FOREIGN KEY (client_user_id) REFERENCES users(user_id)
+    CONSTRAINT item_quantity_positive CHECK (quantity > 0)
 );
 
 -- ============================================
--- TRIGGERS PARA UPDATED_AT
+-- FUNCIÓN Y TRIGGERS PARA UPDATED_AT
 -- ============================================
 
+-- Función para actualizar updated_at automáticamente
 CREATE OR REPLACE FUNCTION update_updated_at_column()
 RETURNS TRIGGER AS $$
 BEGIN
@@ -199,92 +172,60 @@ BEGIN
 END;
 $$ language 'plpgsql';
 
+-- Triggers para actualizar updated_at automáticamente
 CREATE TRIGGER update_users_updated_at BEFORE UPDATE ON users
     FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
 
-CREATE TRIGGER update_inventory_updated_at BEFORE UPDATE ON inventory
+CREATE TRIGGER update_categories_updated_at BEFORE UPDATE ON categories
+    FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+
+CREATE TRIGGER update_products_updated_at BEFORE UPDATE ON products
     FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
 
 -- ============================================
--- FUNCIONES ÚTILES
+-- ÍNDICES PARA OPTIMIZACIÓN DE CONSULTAS
 -- ============================================
 
--- Función para obtener stock disponible
-CREATE OR REPLACE FUNCTION get_available_stock(p_product_id UUID)
-RETURNS INTEGER AS $$
-DECLARE
-    current_stock INTEGER;
-BEGIN
-    SELECT quantity INTO current_stock 
-    FROM inventory 
-    WHERE product_id = p_product_id;
-    
-    RETURN COALESCE(current_stock, 0);
-END;
-$$ LANGUAGE plpgsql;
-
--- Función para calcular uso mensual de un cliente
-CREATE OR REPLACE FUNCTION calculate_monthly_usage(p_client_user_id UUID, p_month DATE)
-RETURNS TABLE(
-    total_products INTEGER,
-    total_quantity INTEGER,
-    storage_days INTEGER,
-    base_fee DECIMAL,
-    overage_fee DECIMAL,
-    total_fee DECIMAL
-) AS $$
-BEGIN
-    -- Lógica simplificada para MVP
-    RETURN QUERY
-    SELECT 
-        COUNT(DISTINCT p.product_id)::INTEGER as total_products,
-        COALESCE(SUM(i.quantity), 0)::INTEGER as total_quantity,
-        30 as storage_days, -- Simplificado
-        500.00::DECIMAL as base_fee, -- Base fija para MVP
-        CASE 
-            WHEN COALESCE(SUM(i.quantity), 0) > 1000 
-            THEN (COALESCE(SUM(i.quantity), 0) - 1000) * 0.50
-            ELSE 0.00
-        END::DECIMAL as overage_fee,
-        (500.00 + 
-         CASE 
-            WHEN COALESCE(SUM(i.quantity), 0) > 1000 
-            THEN (COALESCE(SUM(i.quantity), 0) - 1000) * 0.50
-            ELSE 0.00
-         END)::DECIMAL as total_fee
-    FROM products p
-    LEFT JOIN inventory i ON p.product_id = i.product_id
-    WHERE p.client_user_id = p_client_user_id;
-END;
-$$ LANGUAGE plpgsql;
-
--- ============================================
--- ÍNDICES PARA PERFORMANCE
--- ============================================
-
+-- Índices para tabla users
 CREATE INDEX idx_users_email ON users(email);
 CREATE INDEX idx_users_role ON users(role);
-CREATE INDEX idx_users_is_active ON users(is_active);
+CREATE INDEX idx_users_active ON users(is_active);
+CREATE INDEX idx_users_role_active ON users(role, is_active);
 
-CREATE INDEX idx_products_client_user_id ON products(client_user_id);
+-- Índices para tabla clients
+CREATE INDEX idx_clients_client_number ON clients(client_number);
+CREATE INDEX idx_clients_company_name ON clients(company_name);
+
+-- Índices para tabla employees
+CREATE INDEX idx_employees_position ON employees(position);
+CREATE INDEX idx_employees_shift ON employees(shift);
+
+-- Índices para tabla categories
+CREATE INDEX idx_categories_name ON categories(name);
+
+-- Índices para tabla products
+CREATE INDEX idx_products_client_id ON products(client_id);
 CREATE INDEX idx_products_sku ON products(sku);
+CREATE INDEX idx_products_client_sku ON products(client_id, sku); -- Ya existe como UNIQUE, pero útil para consultas
+CREATE INDEX idx_products_category ON products(category);
+CREATE INDEX idx_products_state ON products(state);
+CREATE INDEX idx_products_location ON products(location);
+CREATE INDEX idx_products_name ON products(product_name);
+CREATE INDEX idx_products_client_state ON products(client_id, state);
+CREATE INDEX idx_products_created_at ON products(created_at);
 
-CREATE INDEX idx_inventory_client_user_id ON inventory(client_user_id);
-CREATE INDEX idx_inventory_status ON inventory(status);
-
-CREATE INDEX idx_movements_client_user_id ON inventory_movements(client_user_id);
-CREATE INDEX idx_movements_created_at ON inventory_movements(created_at);
-
-CREATE INDEX idx_orders_client_user_id ON orders(client_user_id);
+-- Índices para tabla orders
+CREATE INDEX idx_orders_client_id ON orders(client_id);
 CREATE INDEX idx_orders_status ON orders(status);
+CREATE INDEX idx_orders_type ON orders(order_type);
+CREATE INDEX idx_orders_priority ON orders(priority);
+CREATE INDEX idx_orders_order_number ON orders(order_number); -- Ya existe como UNIQUE, pero útil para consultas
+CREATE INDEX idx_orders_client_status ON orders(client_id, status);
+CREATE INDEX idx_orders_created_at ON orders(created_at);
+CREATE INDEX idx_orders_completed_at ON orders(completed_at);
 
--- ============================================
--- CREATE SUPER ADMIN USER (for initial setup)
--- ============================================
-INSERT INTO users (email, password_hash, first_name, last_name, role, is_active)
-VALUES ('main@eigencore.org', '$2b$12$U0twL9F5Om.oVtRFhNPbxum77AMAelxNuHHtcIefaWxdEYOWKDp6a', 'Super', 'Admin', 'admin', TRUE);
+-- Índices para tabla order_items
+CREATE INDEX idx_order_items_order_id ON order_items(order_id);
+CREATE INDEX idx_order_items_product_id ON order_items(product_id);
+CREATE INDEX idx_order_items_order_product ON order_items(order_id, product_id);
 
--- Get id of the created super admin user to insert into admins table
-INSERT INTO admins (user_id)
-SELECT user_id FROM users WHERE email = 'main@eigencore.org';
--- ============================================
